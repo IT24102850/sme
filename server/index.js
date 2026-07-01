@@ -1,9 +1,18 @@
 import 'dotenv/config.js';
+
+console.log('🔧 ENV CHECK:', {
+  url: process.env.SUPABASE_URL,
+  keyExists: !!process.env.SUPABASE_SERVICE_ROLE_KEY,
+});
+
 import express from 'express';
 import cors from 'cors';
-import { randomBytes } from 'node:crypto';
-import { loadDb, saveDb, updateDb, uid, nowIso, dateOnly, hashPassword, verifyPassword, passwordStrength, newAccount, createSessionRecord, getAccountState, planRules, accountCanMutate, addNotification, addEmailLog, publicLabels, addDays } from './db.js';
+import { randomBytes } from 'node:crypto';import { supabase, loadDb, saveDb, updateDb, uid, nowIso, dateOnly, hashPassword, verifyPassword, passwordStrength, newAccount, createSessionRecord, getAccountState, planRules, accountCanMutate, addNotification, addEmailLog, publicLabels, addDays, recordToRow, rowToRecord } from './db.js';
 import { getBusinessPreset } from '../src/lib/business.js';
+
+process.on('unhandledRejection', (reason) => {
+  console.error('UNHANDLED REJECTION:', reason);
+});
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -130,62 +139,130 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.post('/api/auth/signup', async (req, res) => {
-  const { email, password } = req.body || {};
-  if (!email || !password) return res.status(400).json({ error: 'Email and password are required' });
+  console.log('📥 SIGNUP REQUEST:', req.body);
+  const { email, password, ownerName, businessName, contactNumber, businessType = 'generic' } = req.body || {};
+  if (!email || !password || !ownerName || !businessName) {
+    console.log('❌ Missing fields:', { email: !!email, password: !!password, ownerName: !!ownerName, businessName: !!businessName });
+    return res.status(400).json({ error: 'Missing required fields' });
+  }
   if (!passwordStrength(password)) return res.status(400).json({ error: 'Password must be at least 8 characters' });
 
   const normalizedEmail = String(email).trim().toLowerCase();
-  let created = null;
-  await updateDb(async (db) => {
-    if (db.users.some((user) => user.email === normalizedEmail)) return res.status(409).json({ error: 'A user with this email already exists' });
-    const account = newAccount({ businessName: 'New Business', ownerName: 'New User', businessType: 'generic', currency: 'LKR' }); // Create a temporary shell account
-    db.accounts.push(account);
-    const { salt, hash } = hashPassword(password);
-    const user = { id: uid(), accountId: account.id, email: normalizedEmail, passwordSalt: salt, passwordHash: hash, emailVerifiedAt: null, createdAt: nowIso() };
-    db.users.push(user);
-    const verificationToken = randomBytes(24).toString('hex');
-    db.passwordResets.push({ id: uid(), accountId: account.id, userId: user.id, token: verificationToken, type: 'verify-email', createdAt: nowIso(), expiresAt: addDays(new Date(), 2).toISOString(), consumedAt: null });
-    await writeNotification(db, account.id, 'signup', 'Verify your email', `Open /api/auth/verify-email?token=${verificationToken} to verify ${normalizedEmail}.`);
-    account.updatedAt = nowIso();
-    const onboardingToken = createOnboardingToken(db, account.id, user.id, 'signup');
-    created = { user, account, onboardingToken };
-  });
 
-  res.json({
-    user: { id: created.user.id, email: created.user.email, emailVerified: Boolean(created.user.emailVerifiedAt) },
-    account: created.account,
-    onboardingToken: created.onboardingToken,
-    nextStep: 'verify-email',
-  });
+  try {
+    // 1. Check if user already exists
+    const { data: existingUser, error: userError } = await supabase
+      .from('users')
+      .select('id, payload->>email as email')
+      .eq('payload->>email', normalizedEmail)
+      .single();
+
+    if (userError && userError.code !== 'PGRST116') { // PGRST116 = no rows found
+      throw userError;
+    }
+
+    if (existingUser) {
+      return res.status(409).json({ error: 'A user with this email already exists' });
+    }
+
+    // 2. Create the account record
+    const accountRecord = newAccount({ businessName, ownerName, businessType, currency: 'LKR' });
+    accountRecord.onboardingComplete = true;
+    accountRecord.plan = 'trial';
+    accountRecord.subscriptionStatus = 'trial';
+    accountRecord.trialStartedAt = nowIso();
+    accountRecord.trialEndsAt = addDays(new Date(), 14).toISOString();
+    accountRecord.contactNumber = contactNumber;
+    accountRecord.emailVerifiedAt = nowIso(); // Mark email as verified immediately
+
+    const { data: newAccountData, error: accountError } = await supabase
+      .from('accounts')
+      .insert(recordToRow(accountRecord))
+      .select()
+      .single();
+
+    if (accountError) throw accountError;
+
+    // 3. Create the user record
+    const { salt, hash } = hashPassword(password);
+    const userRecord = { id: uid(), accountId: newAccountData.id, email: normalizedEmail, passwordSalt: salt, passwordHash: hash, emailVerifiedAt: nowIso(), createdAt: nowIso() };
+    
+    const { error: newUserError } = await supabase.from('users').insert(recordToRow(userRecord));
+    if (newUserError) throw newUserError;
+
+    // 4. Create a session to log the user in immediately
+    const session = createSessionRecord({ userId: userRecord.id, accountId: newAccountData.id, rememberMe: true });
+    const { error: sessionError } = await supabase.from('sessions').insert(recordToRow(session));
+    if (sessionError) throw sessionError;
+
+    // 5. Set the session cookie and send the response
+    setSessionCookie(res, session.token, session.expiresAt);
+    res.json({
+      user: { id: userRecord.id, email: userRecord.email, emailVerified: true },
+      account: rowToRecord(newAccountData),
+      labels: publicLabels(rowToRecord(newAccountData)),
+      planState: getAccountState(rowToRecord(newAccountData)),
+    });
+
+  } catch (error) {
+    console.error('💥 SIGNUP DATABASE ERROR:', error);
+    res.status(500).json({ error: 'Could not create account. Please try again later.' });
+  }
 });
 
 app.post('/api/auth/login', async (req, res) => {
-  const { email, password, rememberMe = true } = req.body || {};
-  const normalizedEmail = String(email || '').trim().toLowerCase();
-  const db = await loadDb();
-  const user = db.users.find((entry) => entry.email === normalizedEmail);
-  if (!user || !verifyPassword(String(password || ''), user.passwordSalt, user.passwordHash)) {
-    return res.status(401).json({ error: 'Invalid email or password' });
+  try {
+    const { email, password, rememberMe = true } = req.body || {};
+    const normalizedEmail = String(email || '').trim().toLowerCase();
+    console.log('🔍 LOGIN ATTEMPT:', normalizedEmail);
+
+    // 1. Find the user by email directly in Supabase
+    const { data: userData, error: userError } = await supabase
+      .from('users')
+      .select('id, account_id, payload')
+      .eq('payload->>email', normalizedEmail)
+      .single();
+
+    if (userError || !userData) {
+      console.log('👤 User not found in database.');
+      return res.status(401).json({ error: 'Invalid email or password' });
+    }
+
+    const user = rowToRecord(userData);
+    console.log('👤 User found:', !!user);
+
+    // 2. Verify the password
+    const passwordValid = verifyPassword(String(password || ''), user.passwordSalt, user.passwordHash);
+    console.log('🔑 Password valid:', passwordValid);
+    if (!passwordValid) {
+      return res.status(401).json({ error: 'Invalid email or password' });
+    }
+
+    // 3. Fetch the associated account
+    const { data: accountData, error: accountError } = await supabase.from('accounts').select('*').eq('id', user.accountId).single();
+    if (accountError || !accountData) return res.status(401).json({ error: 'Account not found' });
+    const account = rowToRecord(accountData);
+    if (!account) return res.status(401).json({ error: 'Account not found' });
+
+    // 4. Create a session and save it to the database
+    const session = createSessionRecord({ userId: user.id, accountId: account.id, rememberMe });
+    const { error: sessionError } = await supabase.from('sessions').insert(recordToRow(session));
+    if (sessionError) throw sessionError;
+
+    // 5. Set the cookie and send the response
+    setSessionCookie(res, session.token, session.expiresAt);
+    res.json({ 
+      user: { id: user.id, email: user.email, emailVerified: Boolean(user.emailVerifiedAt) },
+      account,
+      labels: publicLabels(account),
+      planState: getAccountState(account)
+    });
+    
+  } catch (err) {
+    console.error('💥 LOGIN ERROR:', err.message);
+    console.error(err.stack);
+    res.status(500).json({ error: 'Server error during login' });
   }
-  const account = db.accounts.find((entry) => entry.id === user.accountId && !entry.deletedAt);
-  if (!account) return res.status(401).json({ error: 'Account not found' });
-  if (!user.emailVerifiedAt) {
-    return res.status(403).json({ error: 'Email not verified yet', needsVerification: true });
-  }
-  if (!account.onboardingComplete) {
-    const onboardingToken = createOnboardingToken(db, account.id, user.id, 'login');
-    await saveDb(db);
-    return res.status(409).json({ error: 'Onboarding required', needsOnboarding: true, onboardingToken, user: { id: user.id, email: user.email, emailVerified: Boolean(user.emailVerifiedAt) }, account, labels: publicLabels(account), planState: getAccountState(account) });
-  }
-  const session = createSessionRecord({ userId: user.id, accountId: account.id, rememberMe });
-  db.sessions.push(session);
-  await refreshAutomations();
-  await updateDb(async (nextDb) => {
-    nextDb.sessions = db.sessions;
-    return nextDb;
-  });
-  setSessionCookie(res, session.token, session.expiresAt);
-  res.json({ user: { id: user.id, email: user.email, emailVerified: Boolean(user.emailVerifiedAt) }, account, labels: publicLabels(account), planState: getAccountState(account) });
 });
 
 app.post('/api/auth/logout', async (req, res) => {

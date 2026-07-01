@@ -7,15 +7,22 @@ const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001';
  * @param {object} options - The options for the fetch request.
  * @returns {Promise<any>} - The JSON response from the API.
  */
-async function request(endpoint, options) {
+async function request(endpoint, options = {}) {
+  const headers = {
+    ...(options.headers || {}),
+  };
+
+  if (options.body && !(options.body instanceof FormData) && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+
   const url = `${API_URL}${endpoint}`;
-  
-  // Debug: log the exact URL being called
   console.log(`[API] ${options.method || 'GET'} ${url}`);
 
   let response;
   try {
-    response = await fetch(url, options);
+    // Use 'include' for credentials to automatically send the HttpOnly session cookie
+    response = await fetch(url, { ...options, headers, credentials: 'include' });
   } catch (networkError) {
     // Network errors: server not running, CORS blocked, DNS failed, etc.
     console.error('[API] Network error:', networkError);
@@ -28,7 +35,7 @@ async function request(endpoint, options) {
   // Handle empty responses (e.g., 204 No Content)
   const contentType = response.headers.get('content-type');
   let data;
-  
+
   if (contentType && contentType.includes('application/json')) {
     data = await response.json();
   } else {
@@ -39,7 +46,11 @@ async function request(endpoint, options) {
   if (!response.ok) {
     const errorMessage = data.error || data.message || `HTTP ${response.status}: ${response.statusText}`;
     console.error('[API] Server error:', { status: response.status, data });
-    throw new Error(errorMessage);
+
+    // Attach response data to error for upstream handling (e.g., onboarding redirects)
+    const error = new Error(errorMessage);
+    error.data = data;
+    throw error;
   }
 
   return data;
@@ -47,29 +58,25 @@ async function request(endpoint, options) {
 
 /**
  * Calls the backend to sign up a new user.
- * @param {string} email
- * @param {string} password
+ * @param {object} payload - The user and business details.
  * @returns {Promise<any>}
  */
-export const signup = (email, password) => {
+export const signup = (payload) => {
   return request('/api/auth/signup', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify(payload),
   });
 };
 
 /**
  * Calls the backend to log in an existing user.
- * @param {string} email
- * @param {string} password
+ * @param {object} credentials - Object with email and password.
  * @returns {Promise<any>}
  */
-export const login = (email, password) => {
+export const login = (credentials) => {
   return request('/api/auth/login', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify(credentials),
   });
 };
 
@@ -86,6 +93,10 @@ export const me = () => {
  * @returns {Promise<any>}
  */
 export const logout = () => {
+  // Clear local storage on logout
+  localStorage.removeItem('kadey_user');
+  localStorage.removeItem('kadey_business_type');
+
   return request('/api/auth/logout', {
     method: 'POST',
   });

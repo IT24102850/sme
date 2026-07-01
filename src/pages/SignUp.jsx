@@ -1,13 +1,23 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Eye, EyeOff, Loader2 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { signup } from '../api';
+import { getBusinessTypes } from '../lib/business';
 
 export default function SignUp() {
   const navigate = useNavigate();
+  const [businessTypes, setBusinessTypes] = useState([]);
+
+  useEffect(() => {
+    setBusinessTypes(getBusinessTypes());
+  }, []);
 
   // Form state
   const [formData, setFormData] = useState({
+    ownerName: '',
+    businessName: '',
+    contactNumber: '',
+    businessType: 'generic',
     email: '',
     password: '',
     confirmPassword: '',
@@ -36,6 +46,18 @@ export default function SignUp() {
   // Validate Step 1 fields
   const validateForm = () => {
     const newErrors = {};
+
+    if (!formData.ownerName.trim()) {
+      newErrors.ownerName = 'Your name is required';
+    }
+
+    if (!formData.businessName.trim()) {
+      newErrors.businessName = 'Business name is required';
+    }
+
+    if (!formData.contactNumber.trim()) {
+      newErrors.contactNumber = 'Contact number is required';
+    }
 
     if (!formData.email.trim()) {
       newErrors.email = 'Email is required';
@@ -68,20 +90,20 @@ export default function SignUp() {
 
     setIsLoading(true);
     try {
-      console.log('Submitting form data:', { email: formData.email });
-      const result = await signup(formData.email, formData.password);
+      const payload = {
+        email: formData.email,
+        password: formData.password,
+        ownerName: formData.ownerName,
+        businessName: formData.businessName,
+        contactNumber: formData.contactNumber,
+        businessType: formData.businessType,
+      };
+      console.log('Submitting form data:', payload);
+      const result = await signup(payload);
       console.log('Sign-up successful:', result);
 
-      // Store token/user data if returned
-      if (result.token) {
-        localStorage.setItem('kadey_token', result.token);
-      }
-      if (result.user) {
-        localStorage.setItem('kadey_user', JSON.stringify(result.user));
-      }
-
-      // Navigate to business setup (Step 2)
-      navigate('/setup-business');
+      // On successful sign-up & login, redirect to the dashboard
+      navigate('/dashboard');
     } catch (err) {
       console.error('Sign-up error:', err);
       setServerError(err.message || 'Something went wrong. Please try again.');
@@ -155,11 +177,7 @@ export default function SignUp() {
           </div>
 
           {/* Info box */}
-          <div className="bg-stone-100 rounded-lg p-4 mb-6">
-            <p className="text-sm text-stone-600">
-              Sign up first. Verification and business setup happen in the next two steps.
-            </p>
-          </div>
+          {/* This info box is no longer needed as we do a single-step signup */}
 
           {/* Server error banner */}
           {serverError && (
@@ -170,6 +188,74 @@ export default function SignUp() {
 
           {/* Form */}
           <form onSubmit={handleSubmit} className="space-y-5">
+            {/* Owner Name */}
+            <div>
+              <label
+                htmlFor="ownerName"
+                className="block text-xs font-medium text-stone-500 uppercase tracking-wider mb-1.5"
+              >
+                Your Name
+              </label>
+              <input
+                id="ownerName"
+                name="ownerName"
+                type="text"
+                value={formData.ownerName}
+                onChange={handleChange}
+                placeholder="e.g. John Doe"
+                autoComplete="name"
+                className={`w-full px-3 py-2.5 bg-white border rounded-lg text-stone-900 placeholder-stone-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-colors ${
+                  errors.ownerName ? 'border-red-300' : 'border-stone-200'
+                }`}
+              />
+              {errors.ownerName && <p className="mt-1.5 text-sm text-red-600">{errors.ownerName}</p>}
+            </div>
+
+            {/* Business Name */}
+            <div>
+              <label
+                htmlFor="businessName"
+                className="block text-xs font-medium text-stone-500 uppercase tracking-wider mb-1.5"
+              >
+                Business Name
+              </label>
+              <input
+                id="businessName"
+                name="businessName"
+                type="text"
+                value={formData.businessName}
+                onChange={handleChange}
+                placeholder="e.g. Acme Inc."
+                className={`w-full px-3 py-2.5 bg-white border rounded-lg text-stone-900 placeholder-stone-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-colors ${
+                  errors.businessName ? 'border-red-300' : 'border-stone-200'
+                }`}
+              />
+              {errors.businessName && <p className="mt-1.5 text-sm text-red-600">{errors.businessName}</p>}
+            </div>
+
+            {/* Contact Number */}
+            <div>
+              <label
+                htmlFor="contactNumber"
+                className="block text-xs font-medium text-stone-500 uppercase tracking-wider mb-1.5"
+              >
+                Contact Number
+              </label>
+              <input
+                id="contactNumber"
+                name="contactNumber"
+                type="tel"
+                value={formData.contactNumber}
+                onChange={handleChange}
+                placeholder="e.g. 0771234567"
+                autoComplete="tel"
+                className={`w-full px-3 py-2.5 bg-white border rounded-lg text-stone-900 placeholder-stone-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-colors ${
+                  errors.contactNumber ? 'border-red-300' : 'border-stone-200'
+                }`}
+              />
+              {errors.contactNumber && <p className="mt-1.5 text-sm text-red-600">{errors.contactNumber}</p>}
+            </div>
+
             {/* Email */}
             <div>
               <label
@@ -263,6 +349,29 @@ export default function SignUp() {
               {errors.confirmPassword && (
                 <p className="mt-1.5 text-sm text-red-600">{errors.confirmPassword}</p>
               )}
+            </div>
+
+            {/* Business Type Dropdown */}
+            <div>
+              <label
+                htmlFor="businessType"
+                className="block text-xs font-medium text-stone-500 uppercase tracking-wider mb-1.5"
+              >
+                Business Type
+              </label>
+              <select
+                id="businessType"
+                name="businessType"
+                value={formData.businessType}
+                onChange={handleChange}
+                className={`w-full px-3 py-2.5 bg-white border rounded-lg text-stone-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-colors ${
+                  errors.businessType ? 'border-red-300' : 'border-stone-200'
+                }`}
+              >
+                {businessTypes.map((type) => (
+                  <option key={type.value} value={type.value}>{type.label}</option>
+                ))}
+              </select>
             </div>
 
             {/* Submit button */}
